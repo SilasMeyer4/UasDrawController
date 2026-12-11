@@ -19,10 +19,10 @@ void main() {
   group('fidelity with real rosbridge', () {
     test('introspection uses /rosapi/* names', () async {
       final graph = await client.fetchGraph();
-      expect(graph.topics.keys, contains('/uas_draw/data'));
+      expect(graph.topics.keys, contains('/uas_draw/data/processed'));
       expect(
-        graph.topics['/uas_draw/data'],
-        'uas_draw_interfaces/msg/UasDrawDataBlock',
+        graph.topics['/uas_draw/data/processed'],
+        'uas_draw_interfaces/msg/MotionSegment',
       );
       expect(graph.topics['/pen/contact'], 'ros_gz_interfaces/msg/Contacts');
       expect(graph.services.keys, contains('/UasDraw/arm'));
@@ -77,11 +77,11 @@ void main() {
     });
 
     test(
-      'a subscribed drawing topic delivers UasDrawDataBlock frames',
+      'a subscribed drawing topic delivers MotionSegment frames',
       () async {
         await client.subscribe(
-          '/uas_draw/data',
-          'uas_draw_interfaces/msg/UasDrawDataBlock',
+          '/uas_draw/data/processed',
+          'uas_draw_interfaces/msg/MotionSegment',
         );
         final received = <Map<String, dynamic>>[];
         final sub = client.messages.listen(received.add);
@@ -89,10 +89,15 @@ void main() {
         await sub.cancel();
         expect(received, isNotEmpty);
         final msg = received.first['msg'] as Map<String, dynamic>;
-        // UasDrawDataBlock nests a geometry_msgs/Point; the app must see that.
-        expect(msg['position'], isA<Map<String, dynamic>>());
-        expect((msg['position'] as Map<String, dynamic>)['x'], isA<num>());
-        expect(msg['is_drawing'], isA<bool>());
+        // MotionSegment nests geometry_msgs/Point and a PenState message.
+        expect(msg['target_pos'], isA<Map<String, dynamic>>());
+        expect((msg['target_pos'] as Map<String, dynamic>)['x'], isA<num>());
+        expect(msg['pen_state'], isA<Map<String, dynamic>>());
+        expect(
+          (msg['pen_state'] as Map<String, dynamic>)['pen_state'],
+          1,
+        );
+        expect(msg['target_speed_in_ms'], isA<num>());
       },
     );
 

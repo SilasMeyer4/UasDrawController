@@ -9,8 +9,7 @@ class FakeTransport implements RosTransport {
   final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
   final StreamController<dynamic> _incoming =
       StreamController<dynamic>.broadcast();
-  final StreamController<String> _errors =
-      StreamController<String>.broadcast();
+  final StreamController<String> _errors = StreamController<String>.broadcast();
   bool _connected = false;
 
   @override
@@ -35,7 +34,7 @@ class FakeTransport implements RosTransport {
   /// Auto-replies to every `call_service` with [onServiceCall], letting a test
   /// drive a whole multi-call sequence such as `fetchGraph()`.
   Map<String, dynamic> Function(String service, Map<String, dynamic> args)?
-      onServiceCall;
+  onServiceCall;
 
   @override
   Future<void> send(dynamic payload) async {
@@ -44,15 +43,18 @@ class FakeTransport implements RosTransport {
     final responder = onServiceCall;
     if (responder == null || payload['op'] != 'call_service') return;
     final service = payload['service'] as String;
-    final args = (payload['args'] as Map?)?.cast<String, dynamic>() ??
+    final args =
+        (payload['args'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
     // Reply asynchronously, like a real node would.
     Future<void>.microtask(() {
-      emit(serviceResponse(
-        payload['id'] as String,
-        service,
-        responder(service, args),
-      ));
+      emit(
+        serviceResponse(
+          payload['id'] as String,
+          service,
+          responder(service, args),
+        ),
+      );
     });
   }
 
@@ -67,6 +69,11 @@ class FakeTransport implements RosTransport {
 
   void emitError(String message) => _errors.add(message);
 
+  void dropConnection([String reason = 'socket closed']) {
+    _connected = false;
+    emitError(reason);
+  }
+
   Map<String, dynamic> lastOp(String op) =>
       sent.lastWhere((frame) => frame['op'] == op);
 
@@ -80,14 +87,13 @@ Map<String, dynamic> serviceResponse(
   String service,
   Map<String, dynamic> values, {
   bool result = true,
-}) =>
-    <String, dynamic>{
-      'op': 'service_response',
-      'id': id,
-      'service': service,
-      'values': values,
-      'result': result,
-    };
+}) => <String, dynamic>{
+  'op': 'service_response',
+  'id': id,
+  'service': service,
+  'values': values,
+  'result': result,
+};
 
 /// Runs [body] with a connected FakeTransport + RosClient.
 Future<T> withClient<T>(

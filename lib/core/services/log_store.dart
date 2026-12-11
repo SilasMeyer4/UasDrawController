@@ -75,6 +75,11 @@ class LogStore extends ChangeNotifier {
   /// reversed list in the log view indexes them.
   LogEntry visibleAt(int index) => _entries[_visible[_visible.length - 1 - index]];
 
+  /// Every retained record matching the filter, including offscreen rows.
+  /// Keep arrival order rather than the UI's newest-first indexing.
+  String exportVisible() =>
+      _visible.map((index) => _entries[index].clipboardText).join('\n');
+
   /// Records in arrival order, newest last.
   void add(LogEntry entry) {
     if (_disposed) return;

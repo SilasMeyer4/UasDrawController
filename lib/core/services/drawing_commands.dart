@@ -307,6 +307,11 @@ class DrawingCommands {
     return readGeometryPoint(response);
   }
 
+  /// `StartInterpreting`: tells the G-code interpreter to start streaming the
+  /// loaded blocks to the processors.
+  Future<UasResult> startInterpreting() =>
+      _simple(LogicalAction.startInterpreting);
+
   /// `Pause`: hold the interpreter where it is.
   Future<UasResult> pause() => _simple(LogicalAction.pause);
 

@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/models/bindings.dart';
 import '../../core/services/connection_manager.dart';
+import '../../core/widgets/copyable_text.dart';
 
 /// ROS graph snapshot plus per-binding capability discovery, so it is obvious
 /// which app actions the connected ROS system can actually serve.
@@ -43,12 +44,13 @@ class DiagnosticsScreen extends StatelessWidget {
               child: ListTile(
                 leading: const Icon(Icons.error_outline),
                 title: const Text('Introspection failed'),
-                subtitle: Text(
+                subtitle: CopyableText(
                   '${cm.graphError}\n\n'
                   'rosbridge answers /rosapi/topics, /rosapi/services and '
                   '/rosapi/nodes. That means the rosapi node is not running: '
                   'start it with '
                   'ros2 launch rosbridge_server rosbridge_websocket_launch.xml.',
+                  copyTooltip: 'Copy diagnostics error',
                 ),
               ),
             ),

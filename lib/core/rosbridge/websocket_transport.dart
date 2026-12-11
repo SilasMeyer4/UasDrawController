@@ -14,8 +14,7 @@ class WebSocketTransport implements RosTransport {
   StreamSubscription<dynamic>? _sub;
   final StreamController<dynamic> _incoming =
       StreamController<dynamic>.broadcast();
-  final StreamController<String> _errors =
-      StreamController<String>.broadcast();
+  final StreamController<String> _errors = StreamController<String>.broadcast();
   bool _connected = false;
   String? _url;
 
@@ -73,7 +72,11 @@ class WebSocketTransport implements RosTransport {
     _channel = channel;
     _sub = channel.stream.listen(
       _onFrame,
-      onDone: () => _onClosed('rosbridge closed the connection'),
+      onDone: () => _onClosed(
+        'rosbridge closed the connection '
+        '(code: ${channel.closeCode ?? 'unknown'}, '
+        'reason: ${channel.closeReason ?? 'not supplied'})',
+      ),
       onError: (Object err) => _onClosed('rosbridge connection error: $err'),
       cancelOnError: false,
     );
@@ -97,7 +100,9 @@ class WebSocketTransport implements RosTransport {
 
   @override
   Future<void> send(dynamic payload) async {
-    if (!_connected || _channel == null) return;
+    if (!_connected || _channel == null) {
+      throw RosTransportException('Not connected to rosbridge');
+    }
     try {
       if (payload is String) {
         _channel!.sink.add(payload);
@@ -106,6 +111,7 @@ class WebSocketTransport implements RosTransport {
       }
     } on Object catch (err) {
       _emitError('failed to send frame: $err');
+      throw RosTransportException('Failed to send rosbridge frame', err);
     }
   }
 

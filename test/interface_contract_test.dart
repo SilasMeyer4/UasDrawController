@@ -8,11 +8,12 @@ import 'package:uasdraw/core/models/bindings.dart';
 /// interface changes, update the table below to match the `.srv`/`.action`
 /// files.
 const Map<LogicalAction, String> expectedTypes = <LogicalAction, String>{
-  LogicalAction.drawData: 'uas_draw_interfaces/msg/UasDrawDataBlock',
+  LogicalAction.drawData: 'uas_draw_interfaces/msg/MotionSegment',
   LogicalAction.bufferStatus: 'uas_draw_interfaces/msg/BufferStatus',
   LogicalAction.penContact: 'ros_gz_interfaces/msg/Contacts',
   LogicalAction.rosout: 'rcl_interfaces/msg/Log',
   LogicalAction.loadGcodeContent: 'uas_draw_interfaces/srv/LoadGCodeContent',
+  LogicalAction.startInterpreting: 'std_srvs/srv/Trigger',
   LogicalAction.pause: 'uas_draw_interfaces/srv/Pause',
   LogicalAction.resume: 'uas_draw_interfaces/srv/Resume',
   LogicalAction.cancelDrawing: 'uas_draw_interfaces/srv/Cancel',
@@ -86,7 +87,10 @@ void main() {
     });
 
     test('the data topic is the one the node publishes', () {
-      expect(bindings.get(LogicalAction.drawData)!.name, '/uas_draw/data');
+      expect(
+        bindings.get(LogicalAction.drawData)!.name,
+        '/uas_draw/data/processed',
+      );
     });
   });
 }

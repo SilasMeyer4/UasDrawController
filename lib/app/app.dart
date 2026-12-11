@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:provider/provider.dart';
+
+import '../core/services/connection_manager.dart';
+import '../core/widgets/copyable_text.dart';
 import '../features/connect/connect_screen.dart';
 import '../features/diagnostics/diagnostics_screen.dart';
 import '../features/drawing/drawing_screen.dart';
@@ -21,8 +25,28 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext context) {
+    final cm = context.watch<ConnectionManager>();
     return Scaffold(
-      body: widget.child,
+      body: Column(
+        children: [
+          if (cm.error != null && !cm.isConnected)
+            MaterialBanner(
+              content: CopyableText(
+                cm.error!,
+                copyTooltip: 'Copy connection error',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: cm.isConnecting || cm.profile == null
+                      ? null
+                      : () => cm.connect(cm.profile!),
+                  child: Text(cm.isConnecting ? 'Connecting...' : 'Reconnect'),
+                ),
+              ],
+            ),
+          Expanded(child: widget.child),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,
         onDestinationSelected: (i) {
@@ -53,7 +77,10 @@ class _AppShellState extends State<AppShell> {
           NavigationDestination(icon: Icon(Icons.list), label: 'Diagnostics'),
           NavigationDestination(icon: Icon(Icons.draw), label: 'Drawing'),
           NavigationDestination(icon: Icon(Icons.flight), label: 'Flight'),
-          NavigationDestination(icon: Icon(Icons.article_outlined), label: 'Logs'),
+          NavigationDestination(
+            icon: Icon(Icons.article_outlined),
+            label: 'Logs',
+          ),
           NavigationDestination(icon: Icon(Icons.info), label: 'About'),
         ],
       ),
@@ -64,18 +91,33 @@ class _AppShellState extends State<AppShell> {
 /// Router factory. GoRouter holds navigation state and can only be attached
 /// to one widget tree, so build a fresh router per app instance (and in tests).
 GoRouter createAppRouter({String initialLocation = '/connect'}) => GoRouter(
-      initialLocation: initialLocation,
+  initialLocation: initialLocation,
+  routes: [
+    ShellRoute(
+      builder: (context, state, child) => AppShell(child: child),
       routes: [
-        ShellRoute(
-          builder: (context, state, child) => AppShell(child: child),
-          routes: [
-            GoRoute(path: '/connect', builder: (context, state) => const ConnectScreen()),
-            GoRoute(path: '/diagnostics', builder: (context, state) => const DiagnosticsScreen()),
-            GoRoute(path: '/drawing', builder: (context, state) => const DrawingScreen()),
-            GoRoute(path: '/flight', builder: (context, state) => const FlightScreen()),
-            GoRoute(path: '/logs', builder: (context, state) => const LogScreen()),
-            GoRoute(path: '/about', builder: (context, state) => const AboutScreen()),
-          ],
+        GoRoute(
+          path: '/connect',
+          builder: (context, state) => const ConnectScreen(),
+        ),
+        GoRoute(
+          path: '/diagnostics',
+          builder: (context, state) => const DiagnosticsScreen(),
+        ),
+        GoRoute(
+          path: '/drawing',
+          builder: (context, state) => const DrawingScreen(),
+        ),
+        GoRoute(
+          path: '/flight',
+          builder: (context, state) => const FlightScreen(),
+        ),
+        GoRoute(path: '/logs', builder: (context, state) => const LogScreen()),
+        GoRoute(
+          path: '/about',
+          builder: (context, state) => const AboutScreen(),
         ),
       ],
-    );
+    ),
+  ],
+);

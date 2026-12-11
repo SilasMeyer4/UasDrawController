@@ -35,7 +35,7 @@ The app includes a built-in simulation backend (`MockTransport`). Use the **"Moc
 
 ## 2. Main Screens
 
-The app uses a bottom navigation bar with four screens: **Connect**, **Diagnostics**, **Drawing**, **Flight**.
+The bottom navigation includes **Connect**, **Diagnostics**, **Drawing**, **Flight**, **Logs**, and **About**.
 
 ### 2.1 Connect
 
@@ -55,6 +55,12 @@ The app uses a bottom navigation bar with four screens: **Connect**, **Diagnosti
 - The app expects `rosbridge_websocket` to be running on the target host (port 9090)
 - Cleartext WebSocket (`ws://`) is permitted on Android for LAN addresses (configured via `network_security_config.xml`)
 - All ROS names are configurable via bindings (not hardcoded)
+- For `ros2 launch uas_draw_launch uas_sim.launch.py`, select the **mavros**
+  binding preset. Existing profiles keep their saved preset; edit and reconnect
+  if they still target the absent `/UasDraw/*` flight wrapper. See the README
+  for the workspace launch/build commands.
+- Unexpected socket closure shows its reason and a **Reconnect** button on
+  every tab. Reconnection is manual; commands are never replayed automatically.
 
 ### 2.2 Diagnostics
 
@@ -68,9 +74,9 @@ The app uses a bottom navigation bar with four screens: **Connect**, **Diagnosti
 - **Services** — List of available services
 
 **Usage:**
-- Refreshes automatically after connecting
+- Refreshes after connecting and every five seconds, including late-starting nodes
 - Use this screen to verify that `rosapi`, `rosbridge_websocket`, your UasDraw nodes, and (if present) MAVROS are all discoverable
-- If expected services like `/UasDraw/arm` or `/UasDraw/load_gcode_content` are missing, they will also be missing from the other screens (capability discovery disables unavailable features)
+- If expected services like `/UasDraw/arm` or `/uas_draw/load_gcode_content` are missing, they will also be missing from the other screens (capability discovery disables unavailable features)
 
 ### 2.3 Drawing
 
@@ -83,8 +89,21 @@ The app uses a bottom navigation bar with four screens: **Connect**, **Diagnosti
 3. The response is `uas_draw_interfaces/Result` with an `operation_result` field;
    failures (for example empty G-code) are surfaced in the status line
 4. The screen subscribes to *Draw Data*
-   (default `uas_draw_interfaces/msg/UasDrawDataBlock` on `/UasDraw/uas_draw/data`)
-   and shows live `is_drawing` state, position, update count and timestamp
+   (default `uas_draw_interfaces/msg/MotionSegment` on
+   `/uas_draw/data/processed`) and shows the target position, commanded speed,
+   pen state, update count and timestamp
+
+**Run control:** the **Start interpreting** button calls
+`/uas_draw/interpreter/start_interpreting` (`std_srvs/srv/Trigger`) to make the
+interpreter stream the loaded G-code. **Pause**, **Resume** and **Cancel
+drawing** call their matching `/uas_draw/*` services. Every control is disabled
+when capability discovery cannot find its service.
+
+The start button is at the top of the Drawing tab. It does not arm the vehicle
+or enter Offboard. A rejected start (e.g. no valid G-code loaded) is shown as a
+failure. Pause/resume/cancel are not implemented by the current workspace;
+do not treat them as available safety controls. Switching flight modes does
+not clear queued drawing commands.
 
 **Live canvas:** the Drawing tab also paints the wall from Gazebo's pen contact
 stream. It subscribes to the *Pen Contact* binding (default `/pen/contact`,
@@ -102,35 +121,98 @@ The **Load G-Code** button is disabled when capability discovery does not find
 the service in the live graph, so you get "service not found" instead of a
 timeout.
 
-**Note:** the ROS side must actually register `/UasDraw/load_gcode_content` for
-upload to work. No such node has been confirmed in the current workspace
-(see Section 4).
+**Note:** the ROS side must actually register `/uas_draw/load_gcode_content` for
+upload to work. The `gcode_interpreter` node registers it in the `uas_draw`
+namespace.
 
 ### 2.4 Flight
 
 **Purpose:** Manual teleoperation and vehicle control.
 
 **Controls (implemented):**
-- **Virtual Joystick** — Two-axis pad publishing `sensor_msgs/msg/Joy` to the bound
-  Joy topic (default `/UasDraw/joy`) at **20 Hz** while a control is engaged.
-  Axes are zeroed and one all-zero sample is published when you release, or when
-  the connection drops.
-- **Vehicle Commands** — Arm, Offboard, Land, RTL buttons, each mapped to a service
+- **Virtual joysticks** — Two spring-centred sticks in a QGroundControl-style
+  layout, usable with touch or a mouse:
+  - **Left stick:** up/down input vertically, yaw input horizontally.
+  - **Right stick:** forward/back input vertically, sideways input horizontally.
+  - Both sticks work together with two fingers.
+    With a **mouse**, hold the **left button** and drag either stick; releasing
+    the button centres that stick, even outside its pad. The cursor changes
+    from grab to grabbing while held. A single mouse controls one stick at a time.
+    Greyed-out sticks and a forbidden cursor mean input has not been enabled or
+    a readiness condition is missing, not that a touchscreen is required.
+  - With the **mavros preset**, request **Position** and wait for PX4 to report
+    **POSCTL**, then press **Enable joystick control** and confirm. Before enabling,
+    the app requires the correct MAVROS topic, a ROS subscriber, a connected FCU,
+    and recent PX4 status. No commands are sent just by opening the page.
+    The link may be enabled while disarmed to provide centred input, but the
+    movement controls stay locked until PX4 reports armed. Reported disarming
+    disables the session again, so later re-arming cannot revive old stick input.
+  - If PX4 needs a pilot signal before selecting Position, **Prepare joystick
+    link (disarmed)** sends zero directional/yaw input and **minimum throttle**
+    first. It is explicitly confirmed, the sticks stay disabled, and no arming or
+    mode change is requested. Request Position yourself, then enable joystick
+    control separately. Preparation ends on reported arming or Position mode.
+  - MAVROS pilot input goes to `/mavros/manual_control/send`
+    (`mavros_msgs/msg/ManualControl`). In Position it is sent at **20 Hz while
+    enabled**, including when the sticks are centred. Releasing one stick centres
+    only that stick. **Centre both sticks** does not disable the input stream.
+  - Changing mode, disabling input, leaving Flight, backgrounding, stale PX4
+    status (3 seconds), or losing the connection disables the session and resets
+    the sticks. **Stopping the stream may trigger PX4's input-loss failsafe.** A
+    neutral packet cannot be delivered over a lost connection. Re-enabling always
+    requires explicit confirmation; there is no automatic takeover or reconnect.
+  - UI inputs are normalized, not velocities. For MAVROS 2.16's send interface,
+    `x=forward*1000`, `y=right*1000`, `r=yawRight*1000`, and `z=(up+1)*500`.
+    Thus centred Position input has `z=500`, not zero; disarmed preparation uses
+    `z=0`. Position-mode directions are vehicle-heading-relative, with PX4's own
+    control settings determining motion. This app does not provide raw throttle
+    flying in Manual/Stabilized/Acro or joystick movement in Offboard.
+  - **PX4 configuration:** verify MAVLink pilot input is permitted by
+    `COM_RC_IN_MODE`, no other controller owns the selected input source, and
+    input-loss failsafes are appropriate. The app does **not** check or change
+    those parameters. Discovering a ROS subscriber does not confirm PX4 acceptance.
+  - The legacy **uasDraw** preset still publishes raw Joy while held, using axes
+    `[forward, -right, up, yaw]`. It requires a separate wrapper/receiver that the
+    standard workspace does not launch. Use **mavros** for the current launch.
+    Old stock MAVROS joystick bindings migrate when the app reloads saved profiles;
+    custom remaps and wrapper bindings are not overwritten.
+- **Board Mode** — Manual, Stabilized, Altitude, Position, Acro, Offboard, Hold
+  and Mission buttons. Each sends one `std_srvs/srv/Trigger` (UasDraw preset) or
+  a `MAV_CMD_DO_SET_MODE` call (MAVROS preset) through its binding. Offboard is
+  the mode that hands control to the companion computer.
+- **Tooltips** — Hover over sticks, mode buttons or vehicle commands for an
+  explanation of the action, requirements and limitations.
+- **Vehicle Commands** — Arm, Land and RTL buttons, each mapped to a service
   call. Buttons are disabled when capability discovery cannot find the service.
 
 > **Safety:** these buttons send immediately. There is **no hold-to-confirm
 > interlock** in the current version. Do not use the app for arming until that
 > interlock exists, and always keep a physical kill switch in reach.
 
-**Telemetry:** not yet implemented.
+**Telemetry:** the Flight tab subscribes to `/mavros/state` and shows the reported
+PX4 mode, FCU connection and armed state. A service acknowledgement alone does
+not confirm a mode change. Use **Position** or **Hold** to request leaving
+Offboard. The ROS interpolator must provide the continuous Offboard setpoints;
+the app's pilot-input stream is not that heartbeat.
 
 **Safety Notes:**
-- A server-side joystick timeout fail-safe is strongly recommended on the ROS
-  side (the app zeroes axes on release, but cannot guarantee connectivity)
+- The app cannot guarantee control-link delivery. Verify PX4's pilot-input-loss
+  behavior and keep an independent recovery/kill mechanism available.
 - Never rely solely on the mobile app for critical failsafes — implement them on
   the drone/Pi
 
 ---
+
+### 2.5 Logs and copying messages
+
+- In **Logs**, use the copy icon beside a record to copy its full timestamp,
+  severity, logger name, and message, including multiline details.
+- The toolbar's **Copy filtered logs** button copies all buffered records
+  matching the selected severity filter, including offscreen rows, oldest first.
+  Select **All** first to copy all buffered logs. Copying does not clear the log.
+- Connection, diagnostics, drawing, and flight errors/results have copy buttons
+  too. Their text is selectable if you only want to copy part of a message.
+- A brief confirmation appears after copying to the system clipboard.
 
 ## 3. Configuration
 
@@ -152,21 +234,26 @@ clear error instead of opening a socket.
 
 ### 3.2 ROS Bindings
 
-All logical actions map to configurable ROS names/types (see `lib/core/models/bindings.dart`). Defaults are aligned with the UasDraw namespace `/UasDraw/...`:
+All logical actions map to configurable ROS names/types (see `lib/core/models/bindings.dart`). New real profiles use **mavros** for the current workspace. The optional **uasDraw** wrapper preset uses the following bindings:
 
 | Action | Type | Default Name |
 |---|---|---|
 | Joystick | `sensor_msgs/msg/Joy` | `/UasDraw/joy` |
 | Arm | `std_srvs/srv/Trigger` | `/UasDraw/arm` |
-| Offboard | `std_srvs/srv/Trigger` | `/UasDraw/offboard` |
+| Board modes | `std_srvs/srv/Trigger` | `/UasDraw/manual` … `/UasDraw/mission` |
 | Land | `std_srvs/srv/Trigger` | `/UasDraw/land` |
 | RTL | `std_srvs/srv/Trigger` | `/UasDraw/rtl` |
-| Load G-Code Content | `uas_draw_interfaces/srv/LoadGCodeContent` | `/UasDraw/load_gcode_content` |
-| Draw Data | `uas_draw_interfaces/msg/UasDrawDataBlock` | `/UasDraw/uas_draw/data` |
+| Start Interpreting | `std_srvs/srv/Trigger` | `/uas_draw/interpreter/start_interpreting` |
+| Load G-Code Content | `uas_draw_interfaces/srv/LoadGCodeContent` | `/uas_draw/load_gcode_content` |
+| Draw Data | `uas_draw_interfaces/msg/MotionSegment` | `/uas_draw/data/processed` |
+| Buffer Status | `uas_draw_interfaces/msg/BufferStatus` | `/uas_draw/processors_pipe/free_queue_capacity` |
 | Pen Contact | `ros_gz_interfaces/msg/Contacts` | `/pen/contact` |
 | Setpoint (Local) | `geometry_msgs/msg/PoseStamped` | `/mavros/setpoint_position/local` |
 | Battery | `mavros_msgs/msg/BatteryState` | `/mavros/battery` |
 | State | `mavros_msgs/msg/State` | `/mavros/state` |
+
+Board modes are Manual, Stabilized, Altitude, Position, Acro, Offboard, Hold and
+Mission, each under `/UasDraw/<mode>`.
 
 **Presets:** switch a profile between **UasDraw** and **MAVROS (direct)** in the
 profile editor. The direct preset uses the real MAVROS 2.x interfaces:
@@ -175,13 +262,14 @@ profile editor. The direct preset uses the real MAVROS 2.x interfaces:
 |---|---|---|---|
 | Arm | `/mavros/cmd/arming` | `mavros_msgs/srv/CommandBool` | `command: bool` |
 | Land | `/mavros/cmd/land` | `mavros_msgs/srv/CommandTOL` | altitude in `command` |
-| Offboard | `/mavros/cmd/command` | `mavros_msgs/srv/CommandLong` | `MAV_CMD_DO_SET_MODE` (176) |
+| Board modes | `/mavros/cmd/command` | `mavros_msgs/srv/CommandLong` | `MAV_CMD_DO_SET_MODE` (176) |
 | RTL | `/mavros/cmd/command` | `mavros_msgs/srv/CommandLong` | `MAV_CMD_DO_SET_MODE` (176) |
 
 There is **no** `/mavros/set_mode` and **no** `/mavros/cmd/rtl`; mode changes go
-through `MAV_CMD_DO_SET_MODE`. The preset fills in PX4 custom mode numbers, which
-are firmware-specific — verify them for your PX4 build before real use. The
-`/UasDraw/*` wrapper is the safer choice.
+through `MAV_CMD_DO_SET_MODE`. The preset fills in PX4 custom mode numbers
+(MANUAL=1, ALTCTL=2, POSCTL=3, AUTO=4, ACRO=5, OFFBOARD=6, STABILIZED=7; AUTO
+sub-modes LOITER=3, MISSION=4, RTL=5), which are firmware-specific — verify them
+for your PX4 build before real use. The `/UasDraw/*` wrapper is the safer choice.
 
 **Capability Discovery:** on connect the app queries `/rosapi/topics`,
 `/rosapi/services` and `/rosapi/nodes`. If a binding's name is absent from the
@@ -198,10 +286,12 @@ For full functionality, the UasDraw ROS system must provide:
 |---|---|
 | `rosbridge_suite` installed | `sudo apt install ros-jazzy-rosbridge-suite`. Launch with `ros2 launch rosbridge_server rosbridge_websocket_launch.xml`, which also starts `rosapi`. |
 | `/rosapi/*` services available | `/rosapi/topics`, `/rosapi/services`, `/rosapi/nodes`, `/rosapi/message_details`. These are the real names; there is no `/rosbridge/topics`. |
-| `/UasDraw/uas_draw/data` topic | `uas_draw_interfaces/msg/UasDrawDataBlock`. Currently declares a nested `position` (`geometry_msgs/Point`), so the app reads `position.x/y/z`. |
+| `/uas_draw/data/processed` topic | `uas_draw_interfaces/msg/MotionSegment`, published by the processors node. The app reads `target_pos` (`geometry_msgs/Point`), `target_speed_in_ms`, and `pen_state.pen_state` (DOWN=1). |
+| `/uas_draw/processors_pipe/free_queue_capacity` topic | `uas_draw_interfaces/msg/BufferStatus`; free slots in the processors → interpolator queue. Optional: the Drawing tab shows `--` when it is absent. |
 | `/pen/contact` topic | `ros_gz_interfaces/msg/Contacts`, bridged from the Gazebo contact sensor with `ros_gz_bridge`. Required for the live canvas. Gazebo publishes the sensor under its scoped name, so the bridge remaps that name to `/pen/contact`. The simulation launch starts this bridge; for a manual Gazebo launch, see the README. |
-| `/UasDraw/load_gcode_content` service | `uas_draw_interfaces/srv/LoadGCodeContent`, request `string content`, response `Result operation_result`. |
-| (Optional) Teleop node | Subscribe to `sensor_msgs/msg/Joy`, publish position setpoints to MAVROS, expose `arm/offboard/land/rtl` as `std_srvs/srv/Trigger`. Implement a joystick timeout fail-safe server-side. |
+| `/uas_draw/load_gcode_content` service | `uas_draw_interfaces/srv/LoadGCodeContent`, request `string content`, response `Result operation_result`. |
+| `/uas_draw/interpreter/start_interpreting` service | `std_srvs/srv/Trigger`; starts streaming the loaded G-code. Served by the interpreter node in the `uas_draw` namespace. |
+| (Optional) Teleop node | Subscribe to `sensor_msgs/msg/Joy`, publish position setpoints to MAVROS, expose `arm`, `manual` … `mission`, `land` and `rtl` as `std_srvs/srv/Trigger`. Implement a joystick timeout fail-safe server-side. |
 | (Optional) MAVROS | `sudo apt install ros-jazzy-mavros ros-jazzy-mavros-msgs`, launch `mavros_node`. Provides `/mavros/battery`, `/mavros/state`, `/mavros/cmd/*`. |
 | (Optional) MAVLink link | rosbridge does not talk MAVLink. You still need a MAVLink path between ROS and PX4. |
 
@@ -209,13 +299,16 @@ For full functionality, the UasDraw ROS system must provide:
 
 These are unresolved in the ROS workspace and need fixing there:
 
-- `UasDrawDataBlock.msg` defines `geometry_msgs/Point position`, but
-  `gcode_interpreter_node.cpp` still assigns `message.x/y/z`.
-- `load_file.hpp` is included but there is no `LoadFile.srv`.
-- No node registering `/UasDraw/load_gcode_content` was found.
+- `uas_draw_interfaces/CMakeLists.txt` no longer generates `DrawPicture.action`
+  (the `action/` directory is empty), but the app still binds
+  `/uas_draw/draw_picture`.
+- `draw_manager` exposes `cancel` as `/uas_draw/cancel`, while the app binds
+  `/uas_draw/cancel_drawing`. `pause`, `resume`, `set_pen`, `set_home`,
+  `set_origin` and `set_drawing_context` have no service implementation in the
+  ROS source.
 
-Until these are fixed, Drawing upload cannot work end to end. See `PLAN.md` for
-the full checklist.
+Until these are fixed, `Draw picture` and the pause/resume/cancel controls
+cannot work end to end. See `PLAN.md` for the full checklist.
 
 ---
 
@@ -228,7 +321,7 @@ the full checklist.
 | Mock mode works but real connection fails | Test with `websocat ws://<pi>:9090` from another device to rule out network/firewall issues. |
 | "ws://" URL error | Only `ws://` and `wss://` are supported. `http://` is rejected before connecting. |
 | Connect hangs | rosbridge accepts the WebSocket but the ROS graph never answers; confirm `rosapi` is running. The connection has a timeout, so it should fail rather than hang. |
-| Load G-Code is greyed out | Capability discovery did not find the bound service. Check `ros2 service list` for `/UasDraw/load_gcode_content`. |
+| Load G-Code is greyed out | Capability discovery did not find the bound service. Check `ros2 service list` for `/uas_draw/load_gcode_content`. |
 | Live canvas is empty or says "no topic" | Check that Gazebo is publishing the scoped sensor topic: `gz topic -l \| grep pen_contact`. Make sure the `ros_gz_bridge` contact bridge remaps that scoped topic to `/pen/contact`, then confirm with `ros2 topic echo /pen/contact --once`. Contacts only arrive while the pen touches the wall. |
 | Joystick feels laggy | Reduce Wi-Fi congestion, prefer 5 GHz if available. The app publishes Joy at 20 Hz while touched; network latency is expected. |
 | Android APK won't install (sideload) | Enable "Install unknown apps" for your file manager/app installer. |

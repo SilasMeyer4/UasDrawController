@@ -10,10 +10,12 @@ import '../../core/rosbridge/ros_client.dart';
 import '../../core/services/connection_manager.dart';
 import '../../core/services/drawing_commands.dart';
 import '../../core/services/pen_trace_store.dart';
+import '../../core/widgets/copyable_text.dart';
 import 'live_canvas.dart';
 
-/// Live view of `/uas_draw/data`, G-code upload, and the buttons that drive the
-/// `uas_draw_interfaces` services and the `DrawPicture` action.
+/// Live view of `/uas_draw/data/processed` (`MotionSegment`), G-code upload, and
+/// the buttons that drive the `uas_draw_interfaces` services and the
+/// `DrawPicture` action.
 class DrawingScreen extends StatefulWidget {
   const DrawingScreen({super.key});
 
@@ -46,6 +48,8 @@ class _DrawingScreenState extends State<DrawingScreen> {
   GeometryPoint? _home;
   GeometryPoint? _origin;
   String? _commandStatus;
+  bool _commandBusy = false;
+  bool _uploading = false;
 
   /// `DrawPicture` goal in flight, plus its latest feedback.
   RosActionGoal? _goal;
@@ -107,7 +111,11 @@ class _DrawingScreenState extends State<DrawingScreen> {
       _stopListening();
       return;
     }
-    if (_sub != null && _dataTopic == topic) return;
+    if (_sub != null &&
+        _dataTopic == topic &&
+        identical(_subClient, cm.client)) {
+      return;
+    }
 
     _stopListening();
     final client = cm.client;
@@ -152,17 +160,24 @@ class _DrawingScreenState extends State<DrawingScreen> {
     }
 
     setState(() {
-      final position =
-          _point(msg['position']) ?? _point(msg) ?? const <String, dynamic>{};
-      _x = _double(position['x']);
-      _y = _double(position['y']);
-      _z = _double(position['z']);
-      _speed = _double(msg['speed_in_ms']);
-      _isDrawing = msg['is_drawing'] == true;
+      // MotionSegment carries the absolute target position, the commanded
+      // speed in m/s, and a nested PenState message.
+      final target = _point(msg['target_pos']);
+      _x = _double(target?['x']);
+      _y = _double(target?['y']);
+      _z = _double(target?['z']);
+      _speed = _double(msg['target_speed_in_ms']);
+      _isDrawing = _isPenDown(msg['pen_state']);
       _updateCount++;
       _lastUpdate = DateTime.now();
       _status = _isDrawing ? 'Drawing' : 'Travelling';
     });
+  }
+
+  /// `pen_state` is a nested `uas_draw_interfaces/PenState`; `1` is pen down.
+  static bool _isPenDown(Object? raw) {
+    if (raw is! Map<String, dynamic>) return false;
+    return raw['pen_state'] == 1;
   }
 
   static Map<String, dynamic>? _point(Object? raw) {
@@ -187,7 +202,9 @@ class _DrawingScreenState extends State<DrawingScreen> {
   /// Runs [body], funnelling both the outcome and any failure into the command
   /// status line so every button reports the same way.
   Future<void> _run(String label, Future<String> Function() body) async {
+    if (_commandBusy) return;
     setState(() {
+      _commandBusy = true;
       _commandStatus = '$label...';
       _lastError = null;
     });
@@ -201,17 +218,19 @@ class _DrawingScreenState extends State<DrawingScreen> {
         _commandStatus = '$label failed';
         _lastError = _reasonOf(err);
       });
+    } finally {
+      if (mounted) setState(() => _commandBusy = false);
     }
   }
 
   /// Unwraps the typed exceptions so the user sees the ROS reason rather than
   /// `Instance of 'RosServiceCallException'`.
   static String _reasonOf(Object err) => switch (err) {
-        RosServiceCallException(:final reason) => reason,
-        RosActionException(:final reason) => reason,
-        DrawingCommandException(:final reason) => reason,
-        _ => err.toString(),
-      };
+    RosServiceCallException(:final reason) => reason,
+    RosActionException(:final reason) => reason,
+    DrawingCommandException(:final reason) => reason,
+    _ => err.toString(),
+  };
 
   Future<void> _pickFile() async {
     final cm = context.read<ConnectionManager>();
@@ -251,7 +270,9 @@ class _DrawingScreenState extends State<DrawingScreen> {
     Binding binding,
     String content,
   ) async {
+    if (_uploading || !mounted) return;
     setState(() {
+      _uploading = true;
       _status = 'Uploading g-code...';
       _lastError = null;
     });
@@ -262,17 +283,21 @@ class _DrawingScreenState extends State<DrawingScreen> {
         binding.argsWith(<String, dynamic>{'content': content}),
       );
       final result = readUasResult(response);
+      if (!mounted) return;
       setState(() {
         _status = result.isSuccess
             ? 'G-code accepted'
             : 'G-code rejected by the ROS node';
         if (!result.isSuccess) _lastError = result.message;
       });
-    } on RosServiceCallException catch (err) {
+    } on Object catch (err) {
+      if (!mounted) return;
       setState(() {
         _status = 'Upload failed';
-        _lastError = err.reason;
+        _lastError = _reasonOf(err);
       });
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
@@ -415,7 +440,10 @@ G00 X0 Y0 Z0
 
     final binding = cm.profile?.bindings.get(LogicalAction.loadGcodeContent);
     final canUpload =
-        binding != null && cm.isAvailable(LogicalAction.loadGcodeContent);
+        binding != null &&
+        cm.isAvailable(LogicalAction.loadGcodeContent) &&
+        !_uploading &&
+        !_commandBusy;
     final topic = _dataBinding(cm)?.name ?? '(unbound)';
     final trace = context.read<PenTraceStore>();
     final contactBinding = cm.profile?.bindings.get(LogicalAction.penContact);
@@ -441,6 +469,8 @@ G00 X0 Y0 Z0
         children: [
           _statusCard(),
           const SizedBox(height: 16),
+          _runControlSection(cm),
+          const SizedBox(height: 16),
           LiveCanvasCard(
             store: trace,
             binding: contactBinding,
@@ -465,21 +495,26 @@ G00 X0 Y0 Z0
           const SizedBox(height: 16),
           _positionSection(cm),
           const SizedBox(height: 16),
-          _runControlSection(cm),
-          const SizedBox(height: 16),
           _drawSection(cm),
           if (_commandStatus != null) ...[
             const SizedBox(height: 16),
             Card(
               child: ListTile(
                 leading: const Icon(Icons.info_outline),
-                title: Text(_commandStatus!),
+                title: CopyableText(
+                  _commandStatus!,
+                  copyTooltip: 'Copy drawing result',
+                ),
               ),
             ),
           ],
           if (_lastError != null) ...[
             const SizedBox(height: 12),
-            Text(_lastError!, style: const TextStyle(color: Colors.red)),
+            CopyableText(
+              _lastError!,
+              style: const TextStyle(color: Colors.red),
+              copyTooltip: 'Copy drawing error',
+            ),
           ],
         ],
       ),
@@ -487,136 +522,135 @@ G00 X0 Y0 Z0
   }
 
   Widget _statusCard() => Card(
-        child: ListTile(
-          title: Text('Status: $_status'),
-          subtitle: Text(
-            'X=${_x.toStringAsFixed(2)} '
-            'Y=${_y.toStringAsFixed(2)} '
-            'Z=${_z.toStringAsFixed(2)}  '
-            'speed=${_speed.toStringAsFixed(2)} m/s  '
-            'drawing=$_isDrawing\n'
-            'buffer free=${_freeCapacity ?? '--'}\n'
-            '$_updateCount updates'
-            '${_lastUpdate == null ? '' : ' - last ${_lastUpdate!.toIso8601String()}'}',
-          ),
-          isThreeLine: true,
-        ),
-      );
+    child: ListTile(
+      title: Text('Status: $_status'),
+      subtitle: Text(
+        'X=${_x.toStringAsFixed(2)} '
+        'Y=${_y.toStringAsFixed(2)} '
+        'Z=${_z.toStringAsFixed(2)}  '
+        'speed=${_speed.toStringAsFixed(2)} m/s  '
+        'drawing=$_isDrawing\n'
+        'buffer free=${_freeCapacity ?? '--'}\n'
+        '$_updateCount updates'
+        '${_lastUpdate == null ? '' : ' - last ${_lastUpdate!.toIso8601String()}'}',
+      ),
+      isThreeLine: true,
+    ),
+  );
 
   Widget _uploadButtons(bool canUpload) => Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          ElevatedButton(
-            onPressed: canUpload ? _pickFile : null,
-            child: const Text('Upload .gcode'),
-          ),
-          OutlinedButton(
-            onPressed: canUpload ? _loadDemo : null,
-            child: const Text('Load demo g-code'),
-          ),
-        ],
-      );
+    spacing: 8,
+    runSpacing: 8,
+    children: [
+      ElevatedButton(
+        onPressed: canUpload ? _pickFile : null,
+        child: const Text('Upload .gcode'),
+      ),
+      OutlinedButton(
+        onPressed: canUpload ? _loadDemo : null,
+        child: const Text('Load demo g-code'),
+      ),
+    ],
+  );
 
   /// Pen selection: `type` and `length_in_cm` sent by one `SetPen` call.
   Widget _penSection(ConnectionManager cm) => _section(
-        'Pen',
-        cm,
-        LogicalAction.setPen,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    'Pen',
+    cm,
+    LogicalAction.setPen,
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           children: [
-            Row(
-              children: [
-                const SizedBox(width: 60, child: Text('Type')),
-                Expanded(
-                  child: DropdownButtonFormField<int>(
-                    initialValue: _pen.type,
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    items: [
-                      for (final type in knownPenTypes)
-                        DropdownMenuItem<int>(
-                          value: type,
-                          child: Text('${penLabel(type)} ($type)'),
-                        ),
-                    ],
-                    onChanged: (value) {
-                      if (value == null) return;
-                      setState(() => _pen = _pen.copyWith(type: value));
-                    },
-                  ),
+            const SizedBox(width: 60, child: Text('Type')),
+            Expanded(
+              child: DropdownButtonFormField<int>(
+                initialValue: _pen.type,
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
                 ),
-              ],
-            ),
-            _slider(
-              'Length',
-              _pen.lengthInCm,
-              min: 0.1,
-              max: 20,
-              unit: 'cm',
-              onChanged: (v) =>
-                  setState(() => _pen = _pen.copyWith(lengthInCm: v)),
+                items: [
+                  for (final type in knownPenTypes)
+                    DropdownMenuItem<int>(
+                      value: type,
+                      child: Text('${penLabel(type)} ($type)'),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() => _pen = _pen.copyWith(type: value));
+                },
+              ),
             ),
           ],
         ),
-        button: ('Set pen', _setPen),
-      );
+        _slider(
+          'Length',
+          _pen.lengthInCm,
+          min: 0.1,
+          max: 20,
+          unit: 'cm',
+          onChanged: (v) => setState(() => _pen = _pen.copyWith(lengthInCm: v)),
+        ),
+      ],
+    ),
+    button: ('Set pen', _setPen),
+  );
 
   /// Canvas size plus the scale flag, sent as one `SetDrawingContext`.
   Widget _contextSection(ConnectionManager cm) => _section(
-        'Drawing context',
-        cm,
-        LogicalAction.setDrawingContext,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _slider(
-              'Width',
-              _canvas.widthInCm,
-              min: 1,
-              max: 500,
-              unit: 'cm',
-              onChanged: (v) =>
-                  setState(() => _canvas = _canvas.copyWith(widthInCm: v)),
-            ),
-            _slider(
-              'Height',
-              _canvas.heightInCm,
-              min: 1,
-              max: 500,
-              unit: 'cm',
-              onChanged: (v) =>
-                  setState(() => _canvas = _canvas.copyWith(heightInCm: v)),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Scale picture to canvas'),
-              subtitle: const Text('scale_picture'),
-              value: _scalePicture,
-              onChanged: (v) => setState(() => _scalePicture = v),
-            ),
-          ],
+    'Drawing context',
+    cm,
+    LogicalAction.setDrawingContext,
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _slider(
+          'Width',
+          _canvas.widthInCm,
+          min: 1,
+          max: 500,
+          unit: 'cm',
+          onChanged: (v) =>
+              setState(() => _canvas = _canvas.copyWith(widthInCm: v)),
         ),
-        button: ('Apply context', _applyContext),
-      );
+        _slider(
+          'Height',
+          _canvas.heightInCm,
+          min: 1,
+          max: 500,
+          unit: 'cm',
+          onChanged: (v) =>
+              setState(() => _canvas = _canvas.copyWith(heightInCm: v)),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Scale picture to canvas'),
+          subtitle: const Text('scale_picture'),
+          value: _scalePicture,
+          onChanged: (v) => setState(() => _scalePicture = v),
+        ),
+      ],
+    ),
+    button: ('Apply context', _applyContext),
+  );
 
   /// Home and origin both answer with a `geometry_msgs/Point`.
   Widget _positionSection(ConnectionManager cm) => _section(
-        'Positions',
-        cm,
-        LogicalAction.setHome,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _pointRow('Home', _home, LogicalAction.setHome, _setHome),
-            const SizedBox(height: 8),
-            _pointRow('Origin', _origin, LogicalAction.setOrigin, _setOrigin),
-          ],
-        ),
-      );
+    'Positions',
+    cm,
+    LogicalAction.setHome,
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _pointRow('Home', _home, LogicalAction.setHome, _setHome),
+        const SizedBox(height: 8),
+        _pointRow('Origin', _origin, LogicalAction.setOrigin, _setOrigin),
+      ],
+    ),
+  );
 
   Widget _pointRow(
     String label,
@@ -643,40 +677,71 @@ G00 X0 Y0 Z0
     );
   }
 
-  /// Pause / resume / cancel. Cancel is a plain `Trigger` so it still works
-  /// when the interpreter is wedged and cannot answer a typed request.
-  Widget _runControlSection(ConnectionManager cm) => Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Run control',
-                  style: Theme.of(context).textTheme.titleSmall),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  _serviceButton(cm, 'Pause', LogicalAction.pause),
-                  _serviceButton(cm, 'Resume', LogicalAction.resume),
-                  _serviceButton(
-                    cm,
-                    'Cancel drawing',
-                    LogicalAction.cancelDrawing,
-                    destructive: true,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
+  /// These controls require separate backend services. Starting the interpreter
+  /// does not arm the vehicle or switch PX4 modes.
+  Widget _runControlSection(ConnectionManager cm) {
+    final startBinding = cm.profile?.bindings.get(
+      LogicalAction.startInterpreting,
+    );
+    final canStart =
+        startBinding?.isService == true &&
+        cm.isAvailable(LogicalAction.startInterpreting) &&
+        !_commandBusy &&
+        !_uploading;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Run control', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: canStart
+                  ? () => _serviceCall(
+                      LogicalAction.startInterpreting,
+                      'Start interpreting',
+                    )
+                  : null,
+              icon: const Icon(Icons.play_arrow),
+              label: const Text('Start interpreting'),
+            ),
+            const SizedBox(height: 8),
+            if (startBinding == null ||
+                !cm.isAvailable(LogicalAction.startInterpreting))
               Text(
-                'Cancel aborts the running job from the node side.',
-                style: Theme.of(context).textTheme.bodySmall,
+                'Start service not found: ${startBinding?.name ?? '(unbound)'}. '
+                'Waiting for ROS discovery; you can also refresh Diagnostics.',
+                style: const TextStyle(color: Colors.orange),
               ),
-            ],
-          ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _serviceButton(cm, 'Pause', LogicalAction.pause),
+                _serviceButton(cm, 'Resume', LogicalAction.resume),
+                _serviceButton(
+                  cm,
+                  'Cancel drawing',
+                  LogicalAction.cancelDrawing,
+                  destructive: true,
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Start interpreting streams the loaded G-code to the processors; '
+              'it does not arm or select Offboard. Upload first, or use the '
+              'backend startup file. Pause/resume/cancel require backend '
+              'services and may be unavailable. Changing flight mode does not '
+              'cancel queued drawing commands.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
         ),
-      );
+      ),
+    );
+  }
 
   Widget _serviceButton(
     ConnectionManager cm,
@@ -685,7 +750,8 @@ G00 X0 Y0 Z0
     bool destructive = false,
   }) {
     final binding = cm.profile?.bindings.get(action);
-    final ready = binding != null && cm.isAvailable(action);
+    final ready =
+        binding?.isService == true && cm.isAvailable(action) && !_commandBusy;
     return destructive
         ? FilledButton.tonal(
             onPressed: ready ? () => _serviceCall(action, label) : null,
@@ -707,12 +773,25 @@ G00 X0 Y0 Z0
     await _run(
       label,
       () async => switch (action) {
+        LogicalAction.startInterpreting => _startResult(
+          await commands.startInterpreting(),
+        ),
         LogicalAction.pause => (await commands.pause()).summary,
         LogicalAction.resume => (await commands.resume()).summary,
         LogicalAction.cancelDrawing => (await commands.cancelDrawing()).summary,
         _ => 'not a run-control command',
       },
     );
+  }
+
+  String _startResult(UasResult result) {
+    if (!result.isSuccess) {
+      throw DrawingCommandException(
+        LogicalAction.startInterpreting,
+        result.summary,
+      );
+    }
+    return result.summary;
   }
 
   /// The `DrawPicture` action: progress from feedback, abort via `action_cancel`.
@@ -747,8 +826,8 @@ G00 X0 Y0 Z0
                     feedback == null
                         ? 'goal accepted, waiting for feedback'
                         : 'line ${feedback.currentLine}  '
-                            '${(feedback.progress * 100).toStringAsFixed(0)}%  '
-                            '${feedback.activePen ?? _pen}',
+                              '${(feedback.progress * 100).toStringAsFixed(0)}%  '
+                              '${feedback.activePen ?? _pen}',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],
@@ -840,27 +919,26 @@ G00 X0 Y0 Z0
     required double max,
     required String unit,
     required ValueChanged<double> onChanged,
-  }) =>
-      Row(
-        children: [
-          SizedBox(width: 60, child: Text(label)),
-          Expanded(
-            child: Slider(
-              value: value.clamp(min, max),
-              min: min,
-              max: max,
-              divisions: ((max - min) * 10).round(),
-              label: '${value.toStringAsFixed(1)} $unit',
-              onChanged: onChanged,
-            ),
-          ),
-          SizedBox(
-            width: 68,
-            child: Text(
-              '${value.toStringAsFixed(1)} $unit',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        ],
-      );
+  }) => Row(
+    children: [
+      SizedBox(width: 60, child: Text(label)),
+      Expanded(
+        child: Slider(
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          divisions: ((max - min) * 10).round(),
+          label: '${value.toStringAsFixed(1)} $unit',
+          onChanged: onChanged,
+        ),
+      ),
+      SizedBox(
+        width: 68,
+        child: Text(
+          '${value.toStringAsFixed(1)} $unit',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ),
+    ],
+  );
 }

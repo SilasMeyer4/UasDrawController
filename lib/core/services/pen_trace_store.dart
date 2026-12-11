@@ -111,7 +111,9 @@ class PenTraceStore extends ChangeNotifier {
     _topic = topic;
     _subClient = client;
     _sub = client.messages.listen(_onFrame);
-    unawaited(client.subscribe(topic, binding.type, throttleRate: 50));
+    unawaited(
+      client.subscribe(topic, binding.type, throttleRate: 50, queueLength: 1),
+    );
   }
 
   void _onFrame(Map<String, dynamic> frame) {

@@ -13,11 +13,20 @@ void main() {
       expect(bindings.get(LogicalAction.arm)?.type, 'std_srvs/srv/Trigger');
       expect(bindings.get(LogicalAction.joy)?.name, '/UasDraw/joy');
       expect(bindings.get(LogicalAction.joy)?.isService, isFalse);
-      expect(bindings.get(LogicalAction.drawData)?.name, '/uas_draw/data');
+      expect(
+        bindings.get(LogicalAction.drawData)?.name,
+        '/uas_draw/data/processed',
+      );
+      expect(
+        bindings.get(LogicalAction.drawData)?.type,
+        'uas_draw_interfaces/msg/MotionSegment',
+      );
     });
 
     test('mavros preset uses real MAVROS 2.x service names and types', () {
       final bindings = Bindings.mavros();
+      expect(bindings.get(LogicalAction.joy)?.name, '/mavros/manual_control/send');
+      expect(bindings.get(LogicalAction.joy)?.type, 'mavros_msgs/msg/ManualControl');
       expect(bindings.get(LogicalAction.arm)?.name, '/mavros/cmd/arming');
       expect(
         bindings.get(LogicalAction.arm)?.type,
@@ -33,13 +42,72 @@ void main() {
       expect(bindings.get(LogicalAction.rtl)?.name, '/mavros/cmd/command');
     });
 
+    test('uasDraw maps every board mode to a wrapper Trigger service', () {
+      final bindings = Bindings.uasDraw();
+      const modes = <LogicalAction, String>{
+        LogicalAction.manual: '/UasDraw/manual',
+        LogicalAction.stabilized: '/UasDraw/stabilized',
+        LogicalAction.altitude: '/UasDraw/altitude',
+        LogicalAction.position: '/UasDraw/position',
+        LogicalAction.acro: '/UasDraw/acro',
+        LogicalAction.offboard: '/UasDraw/offboard',
+        LogicalAction.hold: '/UasDraw/hold',
+        LogicalAction.mission: '/UasDraw/mission',
+      };
+      for (final entry in modes.entries) {
+        final binding = bindings.get(entry.key)!;
+        expect(binding.name, entry.value, reason: '${entry.key} name');
+        expect(binding.isService, isTrue, reason: '${entry.key} kind');
+        expect(
+          binding.type,
+          'std_srvs/srv/Trigger',
+          reason: '${entry.key} type',
+        );
+      }
+    });
+
     test('mode commands use MAV_CMD_DO_SET_MODE with PX4 custom modes', () {
       final bindings = Bindings.mavros();
-      final offboard = bindings.get(LogicalAction.offboard)!;
-      expect(offboard.args['command'], 176);
-      expect(offboard.args['param2'], 6); // OFFBOARD
-      final rtl = bindings.get(LogicalAction.rtl)!;
-      expect(rtl.args['param2'], 5); // AUTO.RTL
+      // mainMode/subMode from px4_custom_mode.h. AUTO carries LOITER/MISSION/
+      // RTL in param3, the rest are single modes.
+      const expected = <LogicalAction, (int, int)>{
+        LogicalAction.manual: (1, 0),
+        LogicalAction.stabilized: (7, 0),
+        LogicalAction.altitude: (2, 0),
+        LogicalAction.position: (3, 0),
+        LogicalAction.acro: (5, 0),
+        LogicalAction.offboard: (6, 0),
+        LogicalAction.hold: (4, 3),
+        LogicalAction.mission: (4, 4),
+        LogicalAction.rtl: (4, 5),
+      };
+      for (final entry in expected.entries) {
+        final binding = bindings.get(entry.key)!;
+        expect(binding.name, '/mavros/cmd/command');
+        expect(binding.type, 'mavros_msgs/srv/CommandLong');
+        expect(binding.args['command'], 176, reason: '${entry.key} command');
+        // param1 must enable PX4 custom mode handling.
+        expect(binding.args['param1'], 1, reason: '${entry.key} param1');
+        expect(
+          binding.args['param2'],
+          entry.value.$1,
+          reason: '${entry.key} main mode',
+        );
+        expect(
+          binding.args['param3'],
+          entry.value.$2,
+          reason: '${entry.key} sub mode',
+        );
+      }
+    });
+
+    test('both presets call the interpreter Trigger service', () {
+      for (final preset in Bindings.presets.values) {
+        final binding = preset.get(LogicalAction.startInterpreting)!;
+        expect(binding.name, '/uas_draw/interpreter/start_interpreting');
+        expect(binding.type, 'std_srvs/srv/Trigger');
+        expect(binding.isService, isTrue);
+      }
     });
 
     test('CommandBool arming defaults to arming the vehicle', () {
@@ -102,6 +170,17 @@ void main() {
   });
 
   group('serialisation', () {
+    test('migrates the old stock MAVROS joystick but preserves wrapper/custom bindings', () {
+      final saved = Bindings.mavros().toJson()
+        ..['joy'] = const Binding.topic('/UasDraw/joy', 'sensor_msgs/msg/Joy').toJson();
+      expect(Bindings.fromJson(saved).get(LogicalAction.joy)?.name,
+          '/mavros/manual_control/send');
+      expect(Bindings.fromJson(Bindings.uasDraw().toJson()).get(LogicalAction.joy)?.name,
+          '/UasDraw/joy');
+      saved['joy'] = const Binding.topic('/custom/joy', 'sensor_msgs/msg/Joy').toJson();
+      expect(Bindings.fromJson(saved).get(LogicalAction.joy)?.name, '/custom/joy');
+    });
+
     test('bindings round-trip through JSON', () {
       final original = Bindings.mavros();
       final restored = Bindings.fromJson(
@@ -122,6 +201,76 @@ void main() {
       expect(restored.get(LogicalAction.joy)?.name, '/j');
       // New defaults are merged into profiles saved before they existed.
       expect(restored.get(LogicalAction.penContact)?.name, '/pen/contact');
+    });
+
+    test('migrates pre-MotionSegment drawing bindings', () {
+      final saved = Bindings.uasDraw().toJson()
+        ..['drawData'] = <String, dynamic>{
+          'name': '/uas_draw/data',
+          'type': 'uas_draw_interfaces/msg/UasDrawDataBlock',
+          'kind': 'topic',
+        }
+        ..['bufferStatus'] = <String, dynamic>{
+          'name': '/uas_draw/buffer_status',
+          'type': 'uas_draw_interfaces/msg/BufferStatus',
+          'kind': 'topic',
+        };
+      final restored = Bindings.fromJson(saved);
+      expect(
+        restored.get(LogicalAction.drawData)?.name,
+        '/uas_draw/data/processed',
+      );
+      expect(
+        restored.get(LogicalAction.drawData)?.type,
+        'uas_draw_interfaces/msg/MotionSegment',
+      );
+      expect(
+        restored.get(LogicalAction.bufferStatus)?.name,
+        '/uas_draw/processors_pipe/free_queue_capacity',
+      );
+    });
+
+    test('a custom drawing topic keeps its name but gains the new type', () {
+      final saved = Bindings.uasDraw().toJson()
+        ..['drawData'] = <String, dynamic>{
+          'name': '/custom/segments',
+          'type': 'uas_draw_interfaces/msg/UasDrawDataBlock',
+          'kind': 'topic',
+        };
+      final restored = Bindings.fromJson(saved);
+      expect(restored.get(LogicalAction.drawData)?.name, '/custom/segments');
+      expect(
+        restored.get(LogicalAction.drawData)?.type,
+        'uas_draw_interfaces/msg/MotionSegment',
+      );
+    });
+
+    test('a saved preset profile gains actions added since it was saved', () {
+      // Simulate a pre-mode profile by dropping the newly added actions.
+      final saved = Bindings.uasDraw().toJson()
+        ..remove('manual')
+        ..remove('offboard')
+        ..remove('mission')
+        ..remove('startInterpreting');
+      final restored = Bindings.fromJson(saved);
+      expect(restored.get(LogicalAction.manual)?.name, '/UasDraw/manual');
+      expect(restored.get(LogicalAction.offboard)?.name, '/UasDraw/offboard');
+      expect(restored.get(LogicalAction.mission)?.name, '/UasDraw/mission');
+      expect(
+        restored.get(LogicalAction.startInterpreting)?.name,
+        '/uas_draw/interpreter/start_interpreting',
+      );
+    });
+
+    test('a saved MAVROS profile keeps MAVROS mode bindings', () {
+      final saved = Bindings.mavros().toJson()
+        ..remove('manual')
+        ..remove('offboard')
+        ..remove('mission');
+      final restored = Bindings.fromJson(saved);
+      expect(restored.get(LogicalAction.manual)?.args['param2'], 1);
+      expect(restored.get(LogicalAction.offboard)?.args['param2'], 6);
+      expect(restored.get(LogicalAction.mission)?.args['param3'], 4);
     });
 
     test('profile round-trips with its bindings', () {

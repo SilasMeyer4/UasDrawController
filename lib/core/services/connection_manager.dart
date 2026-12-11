@@ -13,6 +13,15 @@ import '../rosbridge/websocket_transport.dart';
 /// Owns the connection lifecycle and exposes the ROS graph plus per-action
 /// capability discovery to the UI.
 class ConnectionManager extends ChangeNotifier {
+  ConnectionManager({
+    this.transportFactory,
+    this.graphRefreshInterval = const Duration(seconds: 5),
+  });
+
+  final RosTransport Function()? transportFactory;
+  final Duration graphRefreshInterval;
+  Timer? _graphTimer;
+  bool _refreshing = false;
   ConnectionProfile? _profile;
   RosClient? _client;
   RosGraph _graph = const RosGraph();
@@ -41,6 +50,7 @@ class ConnectionManager extends ChangeNotifier {
   RosClient? get client => _client;
 
   Future<void> connect(ConnectionProfile profile) async {
+    if (_connecting) return;
     _connecting = true;
     _error = null;
     _graphError = null;
@@ -50,10 +60,13 @@ class ConnectionManager extends ChangeNotifier {
     notifyListeners();
 
     await _teardown();
+    _notice = profile.isMock
+        ? 'Using the built-in simulation: no ROS system is contacted.'
+        : null;
 
-    final RosTransport transport = profile.isMock
-        ? MockTransport()
-        : WebSocketTransport();
+    final RosTransport transport =
+        transportFactory?.call() ??
+        (profile.isMock ? MockTransport() : WebSocketTransport());
     final client = RosClient(transport);
     _client = client;
     _profile = profile;
@@ -68,10 +81,24 @@ class ConnectionManager extends ChangeNotifier {
         );
       }
       _messageErrors = client.errors.listen((message) {
+        if (!identical(_client, client)) return;
         _notice = message;
+        if (!client.isConnected) {
+          _error = message;
+          _graphTimer?.cancel();
+          _graph = const RosGraph();
+          _available.clear();
+        }
         notifyListeners();
       });
       await refreshGraph();
+      if (client.isConnected) {
+        // Nodes start after rosbridge in the launch file; discover services
+        // that were absent from the first graph snapshot without reconnecting.
+        _graphTimer = Timer.periodic(graphRefreshInterval, (_) {
+          unawaited(refreshGraph());
+        });
+      }
     } on Object catch (err) {
       _error = err.toString();
       await _teardown();
@@ -86,15 +113,21 @@ class ConnectionManager extends ChangeNotifier {
   /// a failure here means rosbridge is up but rosapi is missing.
   Future<void> refreshGraph() async {
     final client = _client;
-    if (client == null || !client.isConnected) return;
+    if (client == null || !client.isConnected || _refreshing) return;
+    _refreshing = true;
     try {
-      _graph = await client.fetchGraph();
+      final graph = await client.fetchGraph();
+      if (!identical(client, _client) || !client.isConnected) return;
+      _graph = graph;
       _graphError = null;
       _discoverCapabilities();
     } on Object catch (err) {
+      if (!identical(client, _client) || !client.isConnected) return;
       _graph = const RosGraph();
       _available.clear();
       _graphError = err.toString();
+    } finally {
+      _refreshing = false;
     }
     notifyListeners();
   }
@@ -128,6 +161,8 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   Future<void> _teardown() async {
+    _graphTimer?.cancel();
+    _graphTimer = null;
     await _messageErrors?.cancel();
     _messageErrors = null;
     final client = _client;

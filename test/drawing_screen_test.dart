@@ -29,16 +29,15 @@ Future<void> scrollTo(WidgetTester tester, Finder finder) async {
 
 /// The button ancestor of [label].
 Finder buttonFor(String label) => find.ancestor(
-      of: find.text(label),
-      matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
-    );
+  of: find.text(label),
+  matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+);
 
-/// The `Draw picture` action button, found by its play icon because the card
-/// title carries the same text.
-Finder get drawButton => find.ancestor(
-      of: find.byIcon(Icons.play_arrow),
-      matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
-    );
+/// The `Draw picture` action button.
+///
+/// Found by its label inside a button: the card title carries the same text,
+/// and `Start interpreting` also uses a play icon.
+Finder get drawButton => find.widgetWithText(FilledButton, 'Draw picture');
 
 /// [button]'s callback, or null when the button is disabled.
 VoidCallback? callbackOf(WidgetTester tester, Finder button) =>
@@ -48,8 +47,8 @@ VoidCallback? callbackOf(WidgetTester tester, Finder button) =>
 /// gated off.
 final Bindings unbound = Bindings(<LogicalAction, Binding>{
   LogicalAction.drawData: Binding.topic(
-    '/uas_draw/data',
-    'uas_draw_interfaces/msg/UasDrawDataBlock',
+    '/uas_draw/data/processed',
+    'uas_draw_interfaces/msg/MotionSegment',
   ),
 });
 
@@ -81,6 +80,20 @@ void main() {
 
         await scrollTo(tester, find.text('Resume: ok'));
         expect(find.text('Resume: ok'), findsOneWidget);
+      });
+    });
+
+    testWidgets('Start interpreting reports success from the node', (
+      tester,
+    ) async {
+      await withApp(tester, (h) async {
+        await openDrawing(tester);
+        await scrollTo(tester, find.text('Start interpreting'));
+        await tester.tap(buttonFor('Start interpreting'));
+        await tester.pump();
+
+        await scrollTo(tester, find.text('Start interpreting: ok'));
+        expect(find.text('Start interpreting: ok'), findsOneWidget);
       });
     });
 
@@ -298,45 +311,53 @@ void main() {
   ) async {
     await withApp(tester, (h) async {
       await openDrawing(tester);
-      expect(h.cm.client!.subscribed.keys, contains('/uas_draw/data'));
+      expect(
+        h.cm.client!.subscribed.keys,
+        contains('/uas_draw/data/processed'),
+      );
 
       await tester.tap(find.text('About'));
       // The unsubscribe is sent from dispose; give the async gap a turn.
       await tester.pump();
       await tester.pump();
-      expect(h.cm.client!.subscribed.keys, isNot(contains('/uas_draw/data')));
       expect(
         h.cm.client!.subscribed.keys,
-        isNot(contains('/uas_draw/buffer_status')),
+        isNot(contains('/uas_draw/data/processed')),
       );
-    });
-  });
-
-  testWidgets('the status card tracks /uas_draw/data and BufferStatus', (
-    tester,
-  ) async {
-    await withApp(tester, (h) async {
-      await openDrawing(tester);
-      expect(find.textContaining('Waiting for data'), findsOneWidget);
-
-      // The mock publishes data every 500 ms and buffer status every 800 ms.
-      await tester.pump(const Duration(milliseconds: 900));
-      await tester.pump();
-
-      expect(find.textContaining('Waiting for data'), findsNothing);
       expect(
-        find.textContaining('X=1.00 Y=1.00 Z=-0.50'),
-        findsOneWidget,
-        reason: 'the position from the data topic must reach the screen',
+        h.cm.client!.subscribed.keys,
+        isNot(contains('/uas_draw/processors_pipe/free_queue_capacity')),
       );
-      expect(find.textContaining('buffer free='), findsOneWidget);
-      expect(find.textContaining('drawing=true'), findsOneWidget);
     });
   });
+
+  testWidgets(
+    'the status card tracks /uas_draw/data/processed and BufferStatus',
+    (tester) async {
+      await withApp(tester, (h) async {
+        await openDrawing(tester);
+        expect(find.textContaining('Waiting for data'), findsOneWidget);
+
+        // The mock publishes data every 500 ms and buffer status every 800 ms.
+        await tester.pump(const Duration(milliseconds: 900));
+        await tester.pump();
+
+        expect(find.textContaining('Waiting for data'), findsNothing);
+        expect(
+          find.textContaining('X=1.00 Y=1.00 Z=-0.50'),
+          findsOneWidget,
+          reason: 'the position from the data topic must reach the screen',
+        );
+        expect(find.textContaining('buffer free='), findsOneWidget);
+        expect(find.textContaining('drawing=true'), findsOneWidget);
+      });
+    },
+  );
 
   group('live canvas', () {
-    testWidgets('the dimensions dialog updates the wall mapping',
-        (tester) async {
+    testWidgets('the dimensions dialog updates the wall mapping', (
+      tester,
+    ) async {
       await withApp(tester, (h) async {
         await openDrawing(tester);
         await scrollTo(tester, find.byKey(const Key('edit-wall-size')));
@@ -344,14 +365,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        await tester.enterText(
-          find.byKey(const Key('wall-width-input')),
-          '6',
-        );
-        await tester.enterText(
-          find.byKey(const Key('wall-height-input')),
-          '4',
-        );
+        await tester.enterText(find.byKey(const Key('wall-width-input')), '6');
+        await tester.enterText(find.byKey(const Key('wall-height-input')), '4');
         await tester.tap(find.byKey(const Key('wall-size-apply')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
@@ -367,6 +382,7 @@ void main() {
         await openDrawing(tester);
 
         expect(h.cm.client!.subscribed.keys, contains('/pen/contact'));
+        await scrollTo(tester, find.text('Clear'));
         expect(find.textContaining('No contact yet'), findsOneWidget);
 
         // The mock contact stream ticks every 100 ms.
@@ -387,6 +403,7 @@ void main() {
         await tester.pump();
         expect(h.trace.pointCount, greaterThan(0));
 
+        await scrollTo(tester, find.text('Clear'));
         await tester.tap(find.text('Clear'));
         await tester.pump();
 

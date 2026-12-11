@@ -29,6 +29,9 @@ class MockTransport implements RosTransport {
   Timer? _bufferTimer;
   Timer? _rosoutTimer;
   Timer? _contactTimer;
+  Timer? _stateTimer;
+  String _vehicleMode = 'POSCTL';
+  bool _vehicleArmed = false;
 
   /// Every frame the client sent, in order. Useful in tests.
   final List<Map<String, dynamic>> sentOps = <Map<String, dynamic>>[];
@@ -50,6 +53,8 @@ class MockTransport implements RosTransport {
     _advertised.clear();
     _cancelledGoals.clear();
     sentOps.clear();
+    _vehicleMode = 'POSCTL';
+    _vehicleArmed = false;
     _emit(<String, dynamic>{
       'op': 'status',
       'level': 'info',
@@ -104,6 +109,7 @@ class MockTransport implements RosTransport {
         if (topic is String) {
           _subscribed.add(topic);
           _startSimulation();
+          if (topic == '/mavros/state') _emitVehicleState();
         }
       case 'unsubscribe':
         final topic = op['topic'];
@@ -161,6 +167,10 @@ class MockTransport implements RosTransport {
             '/rosbridge_websocket',
           ],
         });
+      case '/rosapi/subscribers':
+        final args = op['args'] as Map<String, dynamic>?;
+        respond({'subscribers': args?['topic'] == '/mavros/manual_control/send'
+            ? ['/mavros/manual_control'] : <String>[]});
       case '/rosapi/message_details':
         final args = op['args'] as Map<String, dynamic>?;
         final type = args?['type'] as String? ?? '';
@@ -176,6 +186,27 @@ class MockTransport implements RosTransport {
             'message': content.trim().isEmpty ? 'empty g-code payload' : '',
           },
         });
+      case '/uas_draw/interpreter/start_interpreting':
+        respond(<String, dynamic>{'success': true, 'message': ''});
+      case '/mavros/cmd/command':
+        final args = op['args'] as Map<String, dynamic>?;
+        if (args?['command'] == 176) {
+          _vehicleMode = switch ((args?['param2'] as num?)?.toInt()) {
+            1 => 'MANUAL', 2 => 'ALTCTL', 3 => 'POSCTL',
+            4 => switch ((args?['param3'] as num?)?.toInt()) {
+              4 => 'AUTO.MISSION', 5 => 'AUTO.RTL', _ => 'AUTO.LOITER',
+            },
+            5 => 'ACRO', 6 => 'OFFBOARD', 7 => 'STABILIZED',
+            _ => _vehicleMode,
+          };
+          _emitVehicleState();
+        }
+        respond({'success': true, 'result': 0});
+      case '/mavros/cmd/arming':
+        final args = op['args'] as Map<String, dynamic>?;
+        _vehicleArmed = args?['value'] == true;
+        _emitVehicleState();
+        respond({'success': true, 'result': 0});
       case '/uas_draw/pause':
       case '/uas_draw/resume':
       case '/uas_draw/set_pen':
@@ -302,6 +333,11 @@ class MockTransport implements RosTransport {
   static const int _goalLinesPerStep = 10;
   static const int _goalTotalLines = _goalSteps * _goalLinesPerStep;
 
+  void _emitVehicleState() => _forward({
+    'op': 'publish', 'topic': '/mavros/state',
+    'msg': {'connected': true, 'armed': _vehicleArmed, 'mode': _vehicleMode},
+  });
+
   /// Fake vehicle + drawing node data, forwarded only to subscribers.
   ///
   /// The timers exist only while something is subscribed: nothing is emitted
@@ -309,6 +345,7 @@ class MockTransport implements RosTransport {
   /// into widget tests as pending FakeTimers.
   void _startSimulation() {
     if (_batteryTimer != null || !_connected) return;
+    _stateTimer = Timer.periodic(const Duration(milliseconds: 500), (_) => _emitVehicleState());
     _batteryTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       _forward(<String, dynamic>{
         'op': 'publish',
@@ -336,32 +373,35 @@ class MockTransport implements RosTransport {
       });
     });
 
+    var segment = 0;
     _dataTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       _forward(<String, dynamic>{
         'op': 'publish',
-        'topic': '/uas_draw/data',
+        'topic': '/uas_draw/data/processed',
         'msg': <String, dynamic>{
-          'type': 1,
-          // UasDrawDataBlock carries a nested geometry_msgs/Point, but the arc
-          // centre offset as three flat float64 fields.
-          'position': <String, dynamic>{'x': 1.0, 'y': 1.0, 'z': -0.5},
-          'arc_center_offset_x': 0.0,
-          'arc_center_offset_y': 0.0,
-          'arc_center_offset_z': 0.0,
-          'speed_in_ms': 0.0,
-          'is_drawing': true,
+          'motion_type': 1,
+          'meta_data': <String, dynamic>{
+            'sequence_number': segment++,
+            'job_id': 0,
+          },
+          'pen_state': <String, dynamic>{'pen_state': 1},
+          'start_pos': <String, dynamic>{'x': 0.0, 'y': 1.0, 'z': -0.5},
+          'target_pos': <String, dynamic>{'x': 1.0, 'y': 1.0, 'z': -0.5},
+          'arc_offset': <String, dynamic>{'x': 0.0, 'y': 0.0, 'z': 0.0},
+          'target_speed_in_ms': 0.1,
+          'clockwise': false,
         },
       });
     });
 
-    // Free capacity of the drawing buffer, drifting down so the UI has a
-    // non-trivial number to render.
+    // Free capacity of the queue feeding the interpolator, drifting down so
+    // the UI has a non-trivial number to render.
     var free = 256;
     _bufferTimer = Timer.periodic(const Duration(milliseconds: 800), (_) {
       free = (free - 8).clamp(0, 256);
       _forward(<String, dynamic>{
         'op': 'publish',
-        'topic': '/uas_draw/buffer_status',
+        'topic': '/uas_draw/processors_pipe/free_queue_capacity',
         'msg': <String, dynamic>{'free_capacity': free},
       });
     });
@@ -473,6 +513,8 @@ class MockTransport implements RosTransport {
   ];
 
   void _stopSimulation() {
+    _stateTimer?.cancel();
+    _stateTimer = null;
     _batteryTimer?.cancel();
     _dataTimer?.cancel();
     _bufferTimer?.cancel();
@@ -501,20 +543,30 @@ class MockTransport implements RosTransport {
 
   static const Map<String, String> _topics = <String, String>{
     '/rosout': 'rcl_interfaces/msg/Log',
-    '/uas_draw/data': 'uas_draw_interfaces/msg/UasDrawDataBlock',
-    '/uas_draw/buffer_status': 'uas_draw_interfaces/msg/BufferStatus',
+    '/uas_draw/data/processed': 'uas_draw_interfaces/msg/MotionSegment',
+    '/uas_draw/processors_pipe/free_queue_capacity':
+        'uas_draw_interfaces/msg/BufferStatus',
     '/pen/contact': 'ros_gz_interfaces/msg/Contacts',
     '/UasDraw/joy': 'sensor_msgs/msg/Joy',
     '/mavros/battery': 'mavros_msgs/msg/BatteryState',
     '/mavros/state': 'mavros_msgs/msg/State',
+    '/mavros/manual_control/send': 'mavros_msgs/msg/ManualControl',
   };
 
   static const Map<String, String> _services = <String, String>{
     '/UasDraw/arm': 'std_srvs/srv/Trigger',
+    '/UasDraw/manual': 'std_srvs/srv/Trigger',
+    '/UasDraw/stabilized': 'std_srvs/srv/Trigger',
+    '/UasDraw/altitude': 'std_srvs/srv/Trigger',
+    '/UasDraw/position': 'std_srvs/srv/Trigger',
+    '/UasDraw/acro': 'std_srvs/srv/Trigger',
     '/UasDraw/offboard': 'std_srvs/srv/Trigger',
+    '/UasDraw/hold': 'std_srvs/srv/Trigger',
+    '/UasDraw/mission': 'std_srvs/srv/Trigger',
     '/UasDraw/land': 'std_srvs/srv/Trigger',
     '/UasDraw/rtl': 'std_srvs/srv/Trigger',
     '/uas_draw/load_gcode_content': 'uas_draw_interfaces/srv/LoadGCodeContent',
+    '/uas_draw/interpreter/start_interpreting': 'std_srvs/srv/Trigger',
     '/uas_draw/cancel_drawing': 'uas_draw_interfaces/srv/Cancel',
     '/uas_draw/pause': 'uas_draw_interfaces/srv/Pause',
     '/uas_draw/resume': 'uas_draw_interfaces/srv/Resume',
@@ -524,6 +576,8 @@ class MockTransport implements RosTransport {
     '/uas_draw/set_drawing_context':
         'uas_draw_interfaces/srv/SetDrawingContext',
     '/mavros/cmd/arming': 'mavros_msgs/srv/CommandBool',
+    '/mavros/cmd/command': 'mavros_msgs/srv/CommandLong',
+    '/mavros/cmd/land': 'mavros_msgs/srv/CommandTOL',
   };
 
   /// Action servers the fake graph serves.
@@ -577,6 +631,21 @@ String rosdrvFor(String type) => switch (type) {
       'uas_draw_interfaces/Pen' => 'uint8 type\n'
           'float64 length_in_cm\n',
       'uas_draw_interfaces/BufferStatus' => 'uint32 free_capacity\n',
+      'uas_draw_interfaces/MotionSegment' => 'uint8 TYPE_RAPID=0\n'
+          'uint8 motion_type\n'
+          'uas_draw_interfaces/MetaData meta_data\n'
+          'uas_draw_interfaces/PenState pen_state\n'
+          'geometry_msgs/Point start_pos\n'
+          'geometry_msgs/Point target_pos\n'
+          'geometry_msgs/Vector3 arc_offset\n'
+          'float64 target_speed_in_ms\n'
+          'bool clockwise\n',
+      'uas_draw_interfaces/MetaData' => 'uint32 sequence_number\n'
+          'uint32 job_id\n',
+      'uas_draw_interfaces/PenState' => 'uint8 pen_state\n',
+      'geometry_msgs/Vector3' => 'float64 x\n'
+          'float64 y\n'
+          'float64 z\n',
       'uas_draw_interfaces/Vector2D' => 'float64 x\n'
           'float64 y\n',
       'uas_draw_interfaces/Canvas' =>

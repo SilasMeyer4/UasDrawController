@@ -38,8 +38,9 @@ Future<void> withApp(
   Future<void> Function(AppHarness harness) body, {
   Bindings? bindings,
   ConnectionProfile? profile,
+  ConnectionManager? manager,
 }) async {
-  final harness = AppHarness();
+  final harness = AppHarness(cm: manager);
   addTearDown(harness.dispose);
   await harness.cm.connect(
     profile ??
@@ -87,7 +88,9 @@ Future<void> withApp(
 
 /// The objects a widget test needs a handle on.
 class AppHarness {
-  final ConnectionManager cm = ConnectionManager();
+  AppHarness({ConnectionManager? cm}) : cm = cm ?? ConnectionManager();
+
+  final ConnectionManager cm;
   final LogStore logs = LogStore();
   final PenTraceStore trace = PenTraceStore();
 
@@ -103,6 +106,32 @@ class AppHarness {
 }
 
 void main() {
+  testWidgets(
+    'editing a saved profile replaces it rather than duplicating it',
+    (tester) async {
+      await withApp(tester, (h) async {
+        await tester.longPress(find.text('ROS 2 host (rosbridge)'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.enterText(
+          find.byType(TextField).first,
+          'Workspace MAVROS',
+        );
+        await tester.ensureVisible(find.text('Save'));
+        await tester.tap(find.text('Save'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+        expect(
+          find.widgetWithText(ListTile, 'Workspace MAVROS'),
+          findsOneWidget,
+        );
+        expect(
+          find.widgetWithText(ListTile, 'ROS 2 host (rosbridge)'),
+          findsNothing,
+        );
+      });
+    },
+  );
+
   testWidgets('App starts on Connect', (tester) async {
     await tester.pumpWidget(const UasDrawApp());
     await tester.pumpAndSettle();
@@ -146,7 +175,7 @@ void main() {
     expect(find.textContaining('Connection failed'), findsOneWidget);
   });
 
-  testWidgets('flight screen advertises Joy and stops the stream on request', (
+  testWidgets('flight sticks publish while held and centre on release', (
     tester,
   ) async {
     await withApp(tester, (h) async {
@@ -154,13 +183,45 @@ void main() {
       await tester.tap(find.text('Flight'));
       await tester.pump();
 
-      await tester.tap(find.text('Start streaming'));
+      final stick = find.byKey(const Key('left-flight-stick'));
+      await tester.ensureVisible(stick);
+      await tester.pump();
+      final gesture = await tester.startGesture(
+        tester.getCenter(stick) - const Offset(0, 30),
+      );
       await tester.pump(const Duration(milliseconds: 200));
       expect(h.cm.client!.advertised, contains('/UasDraw/joy'));
 
-      await tester.tap(find.text('Stop streaming'));
+      await gesture.up();
       await tester.pump(const Duration(milliseconds: 100));
-      expect(find.text('Stop streaming'), findsNothing);
+      expect(find.textContaining('Idle — sticks centred'), findsOneWidget);
+      expect(find.text('Start streaming'), findsNothing);
+    });
+  });
+
+  testWidgets('flight board mode buttons switch the controller mode', (
+    tester,
+  ) async {
+    await withApp(tester, (h) async {
+      await tester.tap(find.text('Flight'));
+      await tester.pump();
+
+      final scrollable = find.byType(Scrollable).first;
+      final position = tester.state<ScrollableState>(scrollable).position;
+      final offboard = find.widgetWithText(FilledButton, 'Offboard');
+      // Scroll without dragging over the sticks, which own their gestures.
+      for (var i = 0; i < 20 && offboard.evaluate().isEmpty; i++) {
+        position.jumpTo(position.pixels + 150);
+        await tester.pump();
+      }
+      await tester.ensureVisible(offboard);
+      await tester.pump();
+      await tester.tap(offboard);
+      await tester.pump();
+
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pump();
+      expect(find.text('Offboard: ok'), findsOneWidget);
     });
   });
 
@@ -170,8 +231,8 @@ void main() {
       await tester.tap(find.text('Drawing'));
       await tester.pump();
 
-      expect(find.text('/uas_draw/data'), findsOneWidget);
-      expect(cm.client!.subscribed.keys, contains('/uas_draw/data'));
+      expect(find.text('/uas_draw/data/processed'), findsOneWidget);
+      expect(cm.client!.subscribed.keys, contains('/uas_draw/data/processed'));
     });
   });
 
@@ -223,7 +284,7 @@ void main() {
       await tester.tap(find.text('Diagnostics'));
       await tester.pump();
       expect(find.text('Bindings'), findsOneWidget);
-      expect(find.textContaining('/uas_draw/data'), findsWidgets);
+      expect(find.textContaining('/uas_draw/data/processed'), findsWidgets);
     });
   });
 

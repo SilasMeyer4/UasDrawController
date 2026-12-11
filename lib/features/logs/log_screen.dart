@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../core/models/log_entry.dart';
 import '../../core/services/connection_manager.dart';
 import '../../core/services/log_store.dart';
+import '../../core/widgets/copyable_text.dart';
 
 /// Tail of the `/rosout` topic.
 ///
@@ -38,6 +39,12 @@ class _LogScreenState extends State<LogScreen> {
       appBar: AppBar(
         title: const Text('Logs'),
         actions: [
+          CopyTextButton(
+            textToCopy: store.exportVisible,
+            tooltip: 'Copy filtered logs',
+            confirmation: 'Filtered logs copied to clipboard',
+            enabled: store.visibleCount > 0,
+          ),
           IconButton(
             tooltip: 'Clear log',
             icon: const Icon(Icons.delete_sweep_outlined),
@@ -186,6 +193,11 @@ class _LogRow extends StatelessWidget {
                 ),
               ],
             ),
+          ),
+          CopyTextButton(
+            textToCopy: () => entry.clipboardText,
+            tooltip: 'Copy log entry',
+            confirmation: 'Log entry copied to clipboard',
           ),
         ],
       ),

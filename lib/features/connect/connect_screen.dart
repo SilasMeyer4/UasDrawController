@@ -5,6 +5,7 @@ import '../../core/models/bindings.dart';
 import '../../core/models/connection_profile.dart';
 import '../../core/services/connection_manager.dart';
 import '../../core/services/profile_store.dart';
+import '../../core/widgets/copyable_text.dart';
 
 /// Pick a connection profile, edit it, and connect to rosbridge.
 class ConnectScreen extends StatefulWidget {
@@ -29,11 +30,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
     setState(() => _profiles = profiles);
   }
 
-  /// Inserts or replaces [profile]. `ConnectionProfile` compares by value, so
-  /// an edited profile replaces the matching one instead of duplicating it.
-  Future<void> _save(ConnectionProfile profile) async {
+  /// Replace the original object: an edited profile is a new instance.
+  Future<void> _save(
+    ConnectionProfile profile, {
+    ConnectionProfile? previous,
+  }) async {
     final profiles = [..._profiles];
-    final index = profiles.indexOf(profile);
+    final index = profiles.indexOf(previous ?? profile);
     if (index >= 0) {
       profiles[index] = profile;
     } else {
@@ -91,11 +94,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         child: CircularProgressIndicator(),
                       )
                     : cm.isConnected && cm.profile == profile
-                        ? const Icon(Icons.check_circle, color: Colors.green)
-                        : null,
-                onTap: cm.isConnecting
-                    ? null
-                    : () => cm.connect(profile),
+                    ? const Icon(Icons.check_circle, color: Colors.green)
+                    : null,
+                onTap: cm.isConnecting ? null : () => cm.connect(profile),
                 onLongPress: () => _edit(profile),
                 leading: PopupMenuButton<String>(
                   tooltip: 'Profile actions',
@@ -125,7 +126,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
               child: ListTile(
                 leading: const Icon(Icons.error_outline),
                 title: const Text('Connection failed'),
-                subtitle: Text(cm.error!),
+                subtitle: CopyableText(
+                  cm.error!,
+                  copyTooltip: 'Copy connection error',
+                ),
               ),
             ),
           ],
@@ -134,7 +138,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
             Card(
               child: ListTile(
                 leading: const Icon(Icons.info_outline),
-                title: Text(cm.notice!),
+                title: CopyableText(
+                  cm.notice!,
+                  copyTooltip: 'Copy connection message',
+                ),
               ),
             ),
           ],
@@ -150,7 +157,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
       builder: (_) => _ProfileEditor(initial: existing),
     );
     if (result == null) return;
-    await _save(result);
+    await _save(result, previous: existing);
   }
 
   /// Asks before dropping a profile. Kept separate from [_edit] so that saving
@@ -189,13 +196,14 @@ class _ProfileEditor extends StatefulWidget {
 }
 
 class _ProfileEditorState extends State<_ProfileEditor> {
-  late final TextEditingController _name =
-      TextEditingController(text: widget.initial?.name ?? 'New profile');
+  late final TextEditingController _name = TextEditingController(
+    text: widget.initial?.name ?? 'New profile',
+  );
   late final TextEditingController _url = TextEditingController(
     text: widget.initial?.wsUrl ?? 'ws://localhost:9090',
   );
   late bool _isMock = widget.initial?.isMock ?? false;
-  late Bindings _bindings = widget.initial?.bindings ?? Bindings.uasDraw();
+  late Bindings _bindings = widget.initial?.bindings ?? Bindings.mavros();
 
   @override
   void dispose() {
@@ -254,17 +262,23 @@ class _ProfileEditorState extends State<_ProfileEditor> {
                   DropdownMenuItem(value: entry.key, child: Text(entry.key)),
               ],
               onChanged: (value) {
-                if (value != null) setState(() => _bindings = Bindings.presets[value]!);
+                if (value != null) {
+                  setState(() => _bindings = Bindings.presets[value]!);
+                }
               },
             ),
             const SizedBox(height: 8),
+            const Text(
+              'For uas_draw_launch use mavros. The uasDraw preset requires '
+              'a separate /UasDraw/* flight-command wrapper.',
+              style: TextStyle(fontSize: 12),
+            ),
             Text(
               'ROS names in use ($preset)',
               style: Theme.of(context).textTheme.labelLarge,
             ),
             const SizedBox(height: 4),
-            for (final action in LogicalAction.values)
-              _bindingRow(action),
+            for (final action in LogicalAction.values) _bindingRow(action),
             const SizedBox(height: 16),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -361,6 +375,8 @@ class _ProfileEditorState extends State<_ProfileEditor> {
     );
     nameController.dispose();
     typeController.dispose();
-    if (result != null) setState(() => _bindings = _bindings.withOverride(action, result));
+    if (result != null) {
+      setState(() => _bindings = _bindings.withOverride(action, result));
+    }
   }
 }

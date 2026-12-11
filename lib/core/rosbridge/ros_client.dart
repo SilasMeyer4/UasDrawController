@@ -95,8 +95,7 @@ class RosClient {
 
   final StreamController<Map<String, dynamic>> _incoming =
       StreamController<Map<String, dynamic>>.broadcast();
-  final StreamController<String> _errors =
-      StreamController<String>.broadcast();
+  final StreamController<String> _errors = StreamController<String>.broadcast();
   final Map<String, Completer<Map<String, dynamic>>> _pending =
       <String, Completer<Map<String, dynamic>>>{};
   final Map<String, _ActionEntry> _actions = <String, _ActionEntry>{};
@@ -122,13 +121,15 @@ class RosClient {
 
   /// Action goals this client has sent and not yet seen a result for.
   Iterable<RosActionGoal> get activeGoals => _actions.values
-      .map((entry) => RosActionGoal(
-            action: entry.action,
-            id: entry.id,
-            result: entry.result.future,
-            feedback: entry.feedback,
-            onCancel: () => cancelAction(entry.id),
-          ))
+      .map(
+        (entry) => RosActionGoal(
+          action: entry.action,
+          id: entry.id,
+          result: entry.result.future,
+          feedback: entry.feedback,
+          onCancel: () => cancelAction(entry.id),
+        ),
+      )
       .toList(growable: false);
 
   Future<void> connect(String url, {Duration? timeout}) async {
@@ -139,10 +140,12 @@ class RosClient {
     await _errorSub?.cancel();
     _sub = _transport.stream().listen(
       _onMessage,
-      onError: (Object err) => _emitError('rosbridge stream error: $err'),
+      onError: (Object err) =>
+          _onTransportError('rosbridge stream error: $err'),
+      onDone: () => _onTransportError('rosbridge stream closed'),
       cancelOnError: false,
     );
-    _errorSub = _transport.errorStream.listen(_emitError);
+    _errorSub = _transport.errorStream.listen(_onTransportError);
   }
 
   Future<void> disconnect() async {
@@ -159,6 +162,7 @@ class RosClient {
 
   Future<void> dispose() async {
     await disconnect();
+    await _transport.dispose();
     // Do not await: a broadcast controller's close future only completes once
     // the done event is delivered, which never happens under fake async.
     unawaited(_incoming.close());
@@ -173,6 +177,15 @@ class RosClient {
       final level = event['level'] as String? ?? 'info';
       final message = event['message'] as String?;
       if (message != null && message.isNotEmpty) {
+        if (level == 'error') {
+          final pending = _pending.remove(event['id']);
+          pending?.completeError(
+            RosServiceCallException(
+              event['service'] as String? ?? 'request ${event['id']}',
+              message,
+            ),
+          );
+        }
         _emitError('rosbridge[$level]: $message');
       }
       return;
@@ -250,7 +263,9 @@ class RosClient {
     if (entry == null) return;
 
     final raw = event['values'];
-    final values = raw is Map<String, dynamic> ? raw : const <String, dynamic>{};
+    final values = raw is Map<String, dynamic>
+        ? raw
+        : const <String, dynamic>{};
 
     if (op == 'action_feedback') {
       if (!entry._feedback.isClosed) entry._feedback.add(values);
@@ -303,10 +318,12 @@ class RosClient {
     // the UI is free to only listen to feedback. Without this a rejected goal
     // surfaces as an unhandled async error and can crash the zone.
     unawaited(result.then<void>((_) {}, onError: (Object _) {}));
-    unawaited(result.then<void>(
-      (_) => _forgetAction(id),
-      onError: (Object _) => _forgetAction(id),
-    ));
+    unawaited(
+      result.then<void>(
+        (_) => _forgetAction(id),
+        onError: (Object _) => _forgetAction(id),
+      ),
+    );
 
     return RosActionGoal(
       action: action,
@@ -353,11 +370,16 @@ class RosClient {
   Future<void> advertise(String topic, String type) async {
     if (!isConnected || _advertised.containsKey(topic)) return;
     _advertised[topic] = type;
-    await _transport.send(<String, dynamic>{
-      'op': 'advertise',
-      'topic': topic,
-      'type': type,
-    });
+    try {
+      await _transport.send(<String, dynamic>{
+        'op': 'advertise',
+        'topic': topic,
+        'type': type,
+      });
+    } on Object {
+      _advertised.remove(topic);
+      rethrow;
+    }
   }
 
   Future<void> unadvertise(String topic) async {
@@ -382,24 +404,35 @@ class RosClient {
   }) async {
     if (!isConnected || _subscribed.containsKey(topic)) return;
     _subscribed[topic] = type;
-    await _transport.send(<String, dynamic>{
-      'op': 'subscribe',
-      'topic': topic,
-      'type': type,
-      'rate': ?rate,
-      'throttle_rate': ?throttleRate,
-      'queue_length': ?queueLength,
-    });
+    try {
+      await _transport.send(<String, dynamic>{
+        'op': 'subscribe',
+        'topic': topic,
+        'type': type,
+        'rate': ?rate,
+        'throttle_rate': ?throttleRate,
+        'queue_length': ?queueLength,
+      });
+    } on Object catch (err) {
+      _subscribed.remove(topic);
+      // Screens subscribe without awaiting. A socket lost during setup must
+      // be reported through errors, not as an unhandled asynchronous failure.
+      _emitError('Could not subscribe to $topic: $err');
+    }
   }
 
   Future<void> unsubscribe(String topic) async {
     final type = _subscribed.remove(topic);
     if (type == null || !isConnected) return;
-    await _transport.send(<String, dynamic>{
-      'op': 'unsubscribe',
-      'topic': topic,
-      'type': type,
-    });
+    try {
+      await _transport.send(<String, dynamic>{
+        'op': 'unsubscribe',
+        'topic': topic,
+        'type': type,
+      });
+    } on Object catch (err) {
+      _emitError('Could not unsubscribe from $topic: $err');
+    }
   }
 
   /// Drops every subscription made by this client.
@@ -463,7 +496,8 @@ class RosClient {
   Map<String, String> _pairs(Map<String, dynamic> response, String key) {
     final values = response['values'];
     if (values is! Map<String, dynamic>) return const {};
-    final names = (values[key] as List?)?.whereType<String>().toList() ?? const [];
+    final names =
+        (values[key] as List?)?.whereType<String>().toList() ?? const [];
     final types = (values['types'] as List?)?.cast<Object?>() ?? const [];
     final result = <String, String>{};
     for (var i = 0; i < names.length; i++) {
@@ -506,6 +540,16 @@ class RosClient {
   void _emitError(String message) {
     if (_errors.isClosed) return;
     _errors.add(message);
+  }
+
+  void _onTransportError(String message) {
+    if (!isConnected) {
+      _advertised.clear();
+      _subscribed.clear();
+      _failPending(message);
+      _failActions(message);
+    }
+    _emitError(message);
   }
 
   int _seq = 0;

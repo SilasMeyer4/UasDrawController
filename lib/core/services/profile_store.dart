@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/connection_profile.dart';
+import '../models/bindings.dart';
 
 /// Persists connection profiles (endpoint + ROS bindings) to a JSON file in
 /// the platform support directory.
@@ -42,18 +43,20 @@ class ProfileStore {
   }
 
   List<ConnectionProfile> get defaults => <ConnectionProfile>[
-        ConnectionProfile(
-          name: 'Mock (Simulation)',
-          wsUrl: 'mock://local',
-          isMock: true,
-        ),
-        ConnectionProfile(
-          name: 'ROS 2 host (rosbridge)',
-          wsUrl: 'ws://localhost:9090',
-        ),
-        ConnectionProfile(
-          name: 'Drone on LAN (rosbridge)',
-          wsUrl: 'ws://192.168.1.10:9090',
-        ),
-      ];
+    ConnectionProfile(
+      name: 'Mock (Simulation)',
+      wsUrl: 'mock://local',
+      isMock: true,
+    ),
+    ConnectionProfile(
+      name: 'ROS 2 host (rosbridge)',
+      wsUrl: 'ws://localhost:9090',
+      bindings: Bindings.mavros(),
+    ),
+    ConnectionProfile(
+      name: 'Drone on LAN (rosbridge)',
+      wsUrl: 'ws://192.168.1.10:9090',
+      bindings: Bindings.mavros(),
+    ),
+  ];
 }

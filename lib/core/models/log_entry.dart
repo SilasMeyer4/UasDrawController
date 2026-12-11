@@ -50,6 +50,11 @@ class LogEntry {
 
   final String message;
 
+  /// Full timestamp and logger context for pasting into a bug report.
+  String get clipboardText =>
+      '${stamp.toIso8601String()} [${severity.label}]'
+      '${node.isEmpty ? '' : ' [$node]'} $message';
+
   /// `HH:MM:SS.mmm`, which is all that fits in a log row.
   String get timeLabel {
     String two(int v) => v.toString().padLeft(2, '0');
